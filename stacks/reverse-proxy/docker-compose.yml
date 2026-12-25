@@ -1,0 +1,31 @@
+version: "2.4"
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  npm:
+    image: jc21/nginx-proxy-manager:latest
+    container_name: npm
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    logging: *default-logging
+    ports:
+      - "80:80"
+      - "443:443"
+      # Interface d'administration bindée localement (LAN + WireGuard uniquement)
+      - "192.168.1.100:81:81"
+    volumes:
+      - ./data:/data
+      - ./letsencrypt:/etc/letsencrypt
+    networks:
+      - docker_default
+
+networks:
+  docker_default:
+    name: docker_default
+    driver: bridge

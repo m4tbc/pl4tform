@@ -1,0 +1,41 @@
+version: "2.4"
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  dnsmasq:
+    image: dockurr/dnsmasq:latest
+    container_name: dnsmasq
+    restart: unless-stopped
+    mem_limit: 32m
+    cpus: 0.25
+    logging: *default-logging
+    cap_add:
+      - NET_ADMIN
+    ports:
+      # Exposition strictement locale (LAN + clients WireGuard via split-horizon)
+      - "192.168.1.100:53:53/udp"
+      - "192.168.1.100:53:53/tcp"
+    volumes:
+      - ./dnsmasq.conf:/etc/dnsmasq.conf:ro
+    networks:
+      - dnsmasq_net
+    healthcheck:
+      test: ["CMD", "nslookup", "monit.homelab.example.com", "127.0.0.1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  dnsmasq_net:
+    name: dnsmasq_net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.26.0.0/24
+          gateway: 172.26.0.1

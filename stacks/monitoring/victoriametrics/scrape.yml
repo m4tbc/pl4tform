@@ -1,0 +1,113 @@
+global:
+  scrape_interval: 60s
+  scrape_timeout: 15s
+
+scrape_configs:
+  - job_name: "victoriametrics"
+    static_configs:
+      - targets: ["victoriametrics:8428"]
+
+  - job_name: "vmalert"
+    static_configs:
+      - targets: ["vmalert:8880"]
+
+  - job_name: "alertmanager"
+    static_configs:
+      - targets: ["alertmanager:9093"]
+
+  - job_name: "node_exporter"
+    static_configs:
+      - targets: ["node_exporter:9100"]
+        labels:
+          instance: "rpi5-homelab"
+    metric_relabel_configs:
+      # Exclure tout montage exFAT / média externe
+      - source_labels: [fstype]
+        regex: "(?i)exfat|fuseblk|vfat"
+        action: drop
+      - source_labels: [mountpoint]
+        regex: "^/media(/.*)?$"
+        action: drop
+
+  - job_name: "cadvisor"
+    static_configs:
+      - targets: ["cadvisor:8080"]
+        labels:
+          instance: "rpi5-homelab"
+    metric_relabel_configs:
+      - source_labels: [name]
+        regex: "^$"
+        action: drop
+      - source_labels: [device]
+        regex: ".*exfat.*"
+        action: drop
+      - source_labels: [mountpoint]
+        regex: "^/media(/.*)?$"
+        action: drop
+
+  # --- Probes HTTP sur les services de la plateforme ---
+  - job_name: "blackbox_http"
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - "http://host.docker.internal:8096/health"  # Jellyfin (media server)
+          - "http://host.docker.internal:9000/"        # Homepage (portal)
+          - "http://dex:5556/.well-known/openid-configuration" # Dex OIDC
+          - "http://npm:81/api/"                       # Nginx Proxy Manager API admin
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox_exporter:9115
+      - source_labels: [__param_target]
+        regex: ".*:8096/.*"
+        target_label: service
+        replacement: "jellyfin"
+      - source_labels: [__param_target]
+        regex: ".*:9000/.*"
+        target_label: service
+        replacement: "homepage"
+      - source_labels: [__param_target]
+        regex: ".*dex:5556.*"
+        target_label: service
+        replacement: "dex-oidc"
+      - source_labels: [__param_target]
+        regex: ".*npm:81.*"
+        target_label: service
+        replacement: "npm-admin"
+
+  # --- Probe TCP sur le reverse-proxy NPM (HTTPS 443) ---
+  - job_name: "blackbox_tcp"
+    metrics_path: /probe
+    params:
+      module: [tcp_connect]
+    static_configs:
+      - targets:
+          - "npm:443"
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox_exporter:9115
+      - target_label: service
+        replacement: "npm-https"
+
+  # --- Sécurité : CrowdSec Prometheus metrics ---
+  - job_name: "crowdsec"
+    static_configs:
+      - targets: ["crowdsec:6060"]
+        labels:
+          instance: "rpi5-homelab"
+
+  # --- Trafic HTTP NPM : mtail (RPM par domaine & codes HTTP) ---
+  - job_name: "mtail"
+    static_configs:
+      - targets: ["mtail:3903"]
+        labels:
+          instance: "rpi5-homelab"

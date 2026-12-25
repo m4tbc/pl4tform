@@ -1,0 +1,36 @@
+version: "2.4"
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  wetty:
+    image: wettyoss/wetty:latest
+    container_name: wetty
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
+    logging: *default-logging
+    ports:
+      # Accessible uniquement depuis le LAN / WireGuard (ou via NPM Access List privée)
+      - "192.168.1.100:2223:3000"
+    environment:
+      - SSHHOST=192.168.1.100
+      - SSHPORT=2222
+      - SSHUSER=admin
+      - SSHAUTH=publickey
+      - SSHKEY=/keys/id_ed25519
+      - BASE=/
+    volumes:
+      # Clé SSH dédiée montée en lecture seule (hors Git, chmod 600)
+      - ./keys/id_ed25519:/keys/id_ed25519:ro
+    networks:
+      - web_terminal_net
+
+networks:
+  web_terminal_net:
+    name: web_terminal_net
+    driver: bridge

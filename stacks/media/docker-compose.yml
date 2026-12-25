@@ -1,0 +1,141 @@
+version: "2.4"
+
+# Stack applicative Média & P2P — Auto-hébergement de médias personnels et
+# téléchargement P2P de contenus libres de droit (ex. ISO Linux, datasets open source).
+# Architecture conçue pour la maîtrise mémoire sur Pi 5 (8 Go RAM) et prête pour
+# l'isolation ultérieure du trafic sortant P2P via un sidecar Gluetun.
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # --- Serveur média (exposition publique HTTPS via NPM : media.homelab.example.com) ---
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: jellyfin
+    network_mode: "host"
+    restart: unless-stopped
+    mem_limit: 2048m
+    cpus: 3.0
+    logging: *default-logging
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Europe/Paris}
+    volumes:
+      - ./jellyfin/config:/config
+      - ./jellyfin/cache:/cache
+      - ${MEDIA_STORAGE_1:-/mnt/storage1}:/media/storage1:ro
+      - ${MEDIA_STORAGE_2:-/mnt/storage2}:/media/storage2:ro
+    # Accélération matérielle vidéo Raspberry Pi 5 (V4L2 / DRI)
+    devices:
+      - /dev/dri:/dev/dri
+      - /dev/video19:/dev/video19
+      - /dev/video20:/dev/video20
+      - /dev/video21:/dev/video21
+      - /dev/video22:/dev/video22
+    group_add:
+      - "${VIDEO_GID:-128}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8096/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # --- Portail de demandes média (exposition publique HTTPS via NPM : requests.homelab.example.com) ---
+  seerr:
+    image: ghcr.io/seerr-team/seerr:latest
+    container_name: seerr
+    init: true
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 0.75
+    logging: *default-logging
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - TZ=${TZ:-Europe/Paris}
+    ports:
+      - "${HOST_LAN_IP:-192.168.1.100}:5055:5055"
+    volumes:
+      - ./seerr/config:/app/config
+    networks:
+      - docker_default
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:5055/api/v1/status"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # --- Client P2P (ISO Linux / datasets open source) — WebUI LAN/WireGuard uniquement ---
+  # Prêt pour routage sortant futur via Gluetun (network_mode: "service:gluetun").
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    restart: unless-stopped
+    mem_limit: 1536m
+    cpus: 1.5
+    logging: *default-logging
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Europe/Paris}
+      - WEBUI_PORT=8080
+    ports:
+      - "${HOST_LAN_IP:-192.168.1.100}:8080:8080"
+      - "6881:6881"
+      - "6881:6881/udp"
+    volumes:
+      - ./qbittorrent/config:/config
+      - ${DOWNLOADS_DIR:-/mnt/storage1/downloads}:/downloads
+      - ${MEDIA_STORAGE_1:-/mnt/storage1}:/media/storage1
+      - ${MEDIA_STORAGE_2:-/mnt/storage2}:/media/storage2
+    networks:
+      - docker_default
+
+  # --- Gestionnaire d'indexeurs — WebUI LAN/WireGuard uniquement ---
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    container_name: prowlarr
+    restart: unless-stopped
+    mem_limit: 384m
+    cpus: 0.5
+    logging: *default-logging
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Europe/Paris}
+    ports:
+      - "${HOST_LAN_IP:-192.168.1.100}:9696:9696"
+    volumes:
+      - ./prowlarr/config:/config
+    networks:
+      - docker_default
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9696/ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # --- Solveur HTTP interne (0 port hôte exposé, joignable uniquement par Prowlarr sur docker_default) ---
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
+    logging: *default-logging
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - TZ=${TZ:-Europe/Paris}
+    networks:
+      - docker_default
+
+networks:
+  docker_default:
+    external: true

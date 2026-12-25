@@ -1,0 +1,11 @@
+name: homelab/lan-vpn-whitelist
+description: "Whitelist LAN local, VPN WireGuard, loopback et sous-réseaux Docker"
+whitelist:
+  reason: "LAN local, VPN WireGuard & réseaux internes"
+  ip:
+    - "127.0.0.1"
+    - "::1"
+  cidr:
+    - "192.168.1.0/24"
+    - "10.8.0.0/24"
+    - "172.16.0.0/12"

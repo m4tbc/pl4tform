@@ -1,0 +1,31 @@
+# Secrets & variables d'environnement
+.env
+*.env
+!.env.example
+!*.env.example
+
+# Clés privées, certificats & configurations VPN sensibles
+*.key
+*.pem
+*.crt
+*.p12
+wg0.conf
+wg0.json
+id_ed25519
+id_rsa
+*_credentials.yaml
+bouncer*.yaml
+
+# Données runtime, bases SQLite, TSDB & caches
+data/
+config/
+letsencrypt/
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs & fichiers temporaires
+*.log
+*.bak
+*.tmp
+.DS_Store

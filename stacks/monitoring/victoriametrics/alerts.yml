@@ -1,0 +1,404 @@
+groups:
+  # ============================================================================
+  # 1. SUPERVISION & COLLECTEURS
+  # ============================================================================
+  - name: monitoring_health
+    interval: 60s
+    rules:
+      - alert: MonitoringTargetDown
+        expr: up == 0
+        for: 3m
+        labels:
+          severity: warning
+          category: monitoring
+        annotations:
+          summary: "Collecteur indisponible ({{ $labels.job }})"
+          value: "up=0 (>= 3 min)"
+          description: "La cible {{ $labels.instance }} (job {{ $labels.job }}) ne répond plus aux scrapes VictoriaMetrics depuis plus de 3 minutes : perte de visibilité et d'alerting sur ce périmètre."
+          action: |
+            1. Vérifier l'état et les logs avant tout restart : `docker ps -a --filter name=monitoring` puis `docker logs --tail=80 monitoring-{{ $labels.job }}`
+            2. Contrôler les targets VictoriaMetrics : `docker exec grafana wget -qO- http://victoriametrics:8428/api/v1/targets`
+            3. Si le conteneur est bloqué après analyse : `docker-compose restart {{ $labels.job }}`
+
+      - alert: VictoriaMetricsScrapeErrors
+        expr: sum(increase(vm_promscrape_dial_errors_total[5m]) + increase(vm_promscrape_conn_read_errors_total[5m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+          category: monitoring
+        annotations:
+          summary: "Erreurs de scrape VictoriaMetrics"
+          value: "{{ $value | printf \"%.0f\" }} erreurs / 5 min (> 10)"
+          description: "VictoriaMetrics cumule des erreurs réseau/timeout lors de la collecte des exporters, créant des trous de métriques."
+          action: |
+            1. Identifier la cible en erreur : `docker logs --tail=80 monitoring-victoriametrics | grep -iE 'error|timeout|scrape'`
+            2. Vérifier la charge CPU/RAM des conteneurs : `docker stats --no-stream`
+            3. Contrôler le réseau `monitoring_net` : `docker network inspect monitoring_net | grep -E 'Name|IPv4Address'`
+
+      - alert: VmalertRuleEvaluationErrors
+        expr: increase(vmalert_alerting_rules_errors_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          category: monitoring
+        annotations:
+          summary: "Erreur d'évaluation de règle vmalert ({{ $labels.alertname }})"
+          value: "{{ $value | printf \"%.0f\" }} erreur(s) / 5 min"
+          description: "La règle {{ $labels.alertname }} (groupe {{ $labels.group }}) échoue à l'évaluation dans vmalert : les alertes de cette règle ne sont plus garanties."
+          action: |
+            1. Lire l'erreur exacte dans vmalert : `docker logs --tail=80 monitoring-vmalert`
+            2. Vérifier la santé de VictoriaMetrics : `docker exec monitoring-victoriametrics wget -qO- http://localhost:8428/health`
+            3. Corriger `victoriametrics/alerts.yml` puis recharger : `docker exec monitoring-vmalert wget -qO- --post-data='' http://localhost:8880/-/reload`
+
+  # ============================================================================
+  # 2. MATÉRIEL & SYSTÈME RASPBERRY PI 5
+  # ============================================================================
+  - name: rpi5_hardware
+    interval: 60s
+    rules:
+      # Note : alerte CPU haute volontairement omise (évite les faux positifs
+      # lors des pics de transcodage média ponctuels ; la métrique CPU reste dans Grafana).
+
+      - alert: HostHighMemoryUsage
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 88
+        for: 5m
+        labels:
+          severity: warning
+          category: memory
+        annotations:
+          summary: "RAM élevée sur {{ $labels.instance }}"
+          value: "{{ $value | printf \"%.1f\" }}% (> 88%)"
+          description: "Plus de 88% de la RAM du Pi 5 (8 Go) est consommée : marge réduite avant swap ou OOMKiller."
+          action: |
+            1. Mesurer la RAM hôte et par conteneur : `free -h` et `docker stats --no-stream`
+            2. Lister les processus les plus lourds : `ps -eo pid,user,comm,rss --sort=-rss | head -n 15`
+            3. Identifier une éventuelle fuite mémoire avant tout restart ciblé (`docker restart <conteneur>`)
+
+      - alert: HostCriticalMemoryUsage
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 95
+        for: 3m
+        labels:
+          severity: critical
+          category: memory
+        annotations:
+          summary: "RAM critique sur {{ $labels.instance }}"
+          value: "{{ $value | printf \"%.1f\" }}% (> 95%)"
+          description: "La RAM du Pi 5 dépasse 95% depuis 3 minutes : risque imminent d'OOMKill sur un service de production ou de supervision."
+          action: |
+            1. Vérifier immédiatement d'éventuels OOM noyau : `dmesg -T | grep -iE 'oom|killed' | tail -n 20`
+            2. Identifier le conteneur en saturation : `free -h && docker stats --no-stream`
+            3. Redémarrer uniquement le conteneur responsable (`docker restart <conteneur>`) puis surveiller le retour sous 80%
+
+      - alert: HostSwapUsageHigh
+        expr: (node_memory_SwapTotal_bytes > 0) and (((node_memory_SwapTotal_bytes - node_memory_SwapFree_bytes) / node_memory_SwapTotal_bytes) * 100 > 50)
+        for: 10m
+        labels:
+          severity: warning
+          category: swap
+        annotations:
+          summary: "Swap fortement utilisé sur {{ $labels.instance }}"
+          value: "{{ $value | printf \"%.1f\" }}% (> 50%)"
+          description: "Malgré vm.swappiness=10, plus de 50% du swap est utilisé depuis 10 minutes : pression mémoire persistante."
+          action: |
+            1. Vérifier mémoire et swappiness : `free -h && sysctl vm.swappiness`
+            2. Identifier les processus qui swappent : `grep -H VmSwap /proc/[0-9]*/status 2>/dev/null | sort -k2 -rn | head -n 10`
+            3. Traiter la cause côté conteneur/processus identifié plutôt que de vider le swap à l'aveugle
+
+      - alert: HostRootDiskHigh
+        expr: (1 - (node_filesystem_avail_bytes{mountpoint="/",fstype="ext4"} / node_filesystem_size_bytes{mountpoint="/",fstype="ext4"})) * 100 > 85
+        for: 5m
+        labels:
+          severity: warning
+          category: disk
+        annotations:
+          summary: "Disque système / bientôt plein"
+          value: "{{ $value | printf \"%.1f\" }}% (> 85%)"
+          description: "La partition système / (ext4) dépasse 85% d'occupation : risque de blocage Docker, logs et TSDB VictoriaMetrics."
+          action: |
+            1. Localiser les gros dossiers : `df -h / && sudo du -xhd2 /var/lib/docker /home/admin/docker /tmp | sort -hr | head -n 20`
+            2. Vérifier les images/volumes Docker inutilisés : `docker system df`
+            3. Contrôler les caches applicatifs et les archives temporaires dans `/tmp/homelab_backups`
+
+      - alert: HostRootDiskCritical
+        expr: (1 - (node_filesystem_avail_bytes{mountpoint="/",fstype="ext4"} / node_filesystem_size_bytes{mountpoint="/",fstype="ext4"})) * 100 > 92
+        for: 5m
+        labels:
+          severity: critical
+          category: disk
+        annotations:
+          summary: "Disque système / critique"
+          value: "{{ $value | printf \"%.1f\" }}% (> 92%)"
+          description: "La partition système / dépasse 92% : arrêt imminent des écritures Docker, NPM, CrowdSec et VictoriaMetrics."
+          action: |
+            1. Vérifier espace et inodes : `df -h / && df -ih /`
+            2. Repérer le plus gros dossier sur / : `sudo du -xhd2 /var /home/admin/docker /tmp | sort -hr | head -n 20`
+            3. Purger les fichiers temporaires sûrs (caches/transcodes, `/tmp/homelab_backups`, `docker image prune`) — ne jamais exécuter `docker system prune --volumes` sans contrôle
+
+      - alert: RaspberryPiHighTemp
+        expr: |
+          (
+            max by(instance) (node_thermal_zone_temp{type="cpu-thermal"})
+            or
+            max by(instance) (node_hwmon_temp_celsius{chip=~".*thermal.*"})
+          ) >= 82
+        for: 5m
+        labels:
+          severity: warning
+          category: temperature
+        annotations:
+          summary: "Température Pi 5 élevée (>= 82°C)"
+          value: "{{ $value | printf \"%.1f\" }}°C (>= 82°C)"
+          description: "La température CPU du Pi 5 atteint ou dépasse 82°C depuis plus de 5 minutes : throttling thermique proche ou actif sous charge soutenue."
+          action: |
+            1. Vérifier température, throttling et ventilation : `vcgencmd measure_temp && vcgencmd get_throttled && cat /sys/class/hwmon/hwmon1/fan1_input /sys/class/hwmon/hwmon1/pwm1`
+            2. Identifier la charge en cours : `docker stats --no-stream`
+            3. Contrôler l'aération du boîtier et l'encrassement du dissipateur si la température reste haute au repos
+
+      - alert: RaspberryPiCriticalTemp
+        expr: |
+          (
+            max by(instance) (node_thermal_zone_temp{type="cpu-thermal"})
+            or
+            max by(instance) (node_hwmon_temp_celsius{chip=~".*thermal.*"})
+          ) >= 85
+        for: 3m
+        labels:
+          severity: critical
+          category: temperature
+        annotations:
+          summary: "Température Pi 5 critique (>= 85°C)"
+          value: "{{ $value | printf \"%.1f\" }}°C (>= 85°C)"
+          description: "La température CPU atteint ou dépasse 85°C depuis 3 minutes : throttling sévère actif et risque d'instabilité ou d'arrêt thermique."
+          action: |
+            1. Vérifier throttling et ventilateur immédiatement : `vcgencmd measure_temp && vcgencmd get_throttled && cat /sys/class/hwmon/hwmon1/fan1_input /sys/class/hwmon/hwmon1/pwm1`
+            2. Identifier et alléger la charge CPU soutenue : `docker stats --no-stream`
+            3. Inspecter physiquement le dissipateur/ventilateur Active Cooler (poussière, obstruction, contact thermique)
+
+      - alert: RaspberryPiFanStoppedUnderLoad
+        expr: |
+          (node_hwmon_fan_rpm{chip="platform_cooling_fan"} == 0)
+          and on(instance) (
+            (
+              max by(instance) (node_thermal_zone_temp{type="cpu-thermal"})
+              or
+              max by(instance) (node_hwmon_temp_celsius{chip=~".*thermal.*"})
+            ) > 65
+          )
+        for: 3m
+        labels:
+          severity: critical
+          category: temperature
+        annotations:
+          summary: "Ventilateur Pi 5 à l'arrêt malgré CPU > 65°C"
+          value: "0 RPM (CPU > 65°C)"
+          description: "Le ventilateur PWM du Pi 5 tourne à 0 RPM alors que le CPU dépasse 65°C depuis 3 minutes : panne mécanique ou commande PWM bloquée."
+          action: |
+            1. Contrôler les valeurs capteur/PWM : `cat /sys/class/hwmon/hwmon1/fan1_input /sys/class/hwmon/hwmon1/pwm1 && vcgencmd measure_temp`
+            2. Vérifier les erreurs noyau cooling/fan : `dmesg -T | grep -iE 'fan|thermal|pwm' | tail -n 20`
+            3. Inspecter physiquement le branchement et les pales du ventilateur Active Cooler
+
+      - alert: RaspberryPiFanHighRpm
+        expr: node_hwmon_fan_rpm{chip="platform_cooling_fan"} > 7000
+        for: 5m
+        labels:
+          severity: warning
+          category: fan
+        annotations:
+          summary: "Ventilateur Pi 5 à régime très élevé (> 7000 RPM)"
+          value: "{{ $value | printf \"%.0f\" }} RPM (> 7000 RPM)"
+          description: "Le ventilateur PWM du Pi 5 dépasse 7000 RPM depuis plus de 5 minutes : dissipation thermique très sollicitée (charge prolongée ou radiateur encrassé)."
+          action: |
+            1. Vérifier température CPU, PWM et throttling : `vcgencmd measure_temp && vcgencmd get_throttled && cat /sys/class/hwmon/hwmon1/fan1_input /sys/class/hwmon/hwmon1/pwm1`
+            2. Contrôler les conteneurs actifs : `docker stats --no-stream`
+            3. Si la charge est faible, inspecter le dissipateur Active Cooler (poussière, obstruction du flux d'air)
+
+  # ============================================================================
+  # 3. DISPONIBILITÉ DES SERVICES & CONTENEURS
+  # ============================================================================
+  - name: services_availability
+    interval: 60s
+    rules:
+      - alert: ServiceDown
+        expr: probe_success == 0
+        for: 3m
+        labels:
+          severity: critical
+          category: availability
+        annotations:
+          summary: "Service {{ $labels.service }} indisponible"
+          value: "probe_success=0 (>= 3 min)"
+          description: "La sonde {{ $labels.job }} vers {{ $labels.instance }} échoue depuis plus de 3 minutes : le service {{ $labels.service }} est injoignable."
+          action: |
+            1. Vérifier d'abord qu'une sauvegarde `backup_platform.sh` n'est pas en cours : `ls -la /run/backup.lock 2>/dev/null || echo "pas de backup"`
+            2. Contrôler l'état et les logs avant tout redémarrage : `docker ps -a` puis `docker logs --tail=80 {{ $labels.service }}` (pour `npm-admin`/`npm-https`, lire `docker logs --tail=80 npm`)
+            3. Après diagnostic, relancer uniquement le service ciblé (`docker restart <service>`)
+
+      - alert: ServiceHttpHighLatency
+        expr: probe_success == 1 and probe_duration_seconds > 3
+        for: 5m
+        labels:
+          severity: warning
+          category: latency
+        annotations:
+          summary: "Latence élevée sur {{ $labels.service }}"
+          value: "{{ $value | printf \"%.2f\" }} s (> 3 s)"
+          description: "La sonde {{ $labels.job }} sur {{ $labels.service }} met plus de 3 secondes à répondre depuis 5 minutes : dégradation avant coupure probable."
+          action: |
+            1. Contrôler la charge CPU/RAM et les logs du service : `docker stats --no-stream` et `docker logs --tail=60 {{ $labels.service }}`
+            2. Vérifier la latence I/O système : `vmstat 1 5`
+            3. Vérifier les erreurs upstream dans NPM : `docker logs --tail=40 npm`
+
+      - alert: ContainerNearMemoryLimit
+        expr: |
+          (container_memory_working_set_bytes{name!=""} / container_spec_memory_limit_bytes{name!=""}) * 100 > 90
+          and container_spec_memory_limit_bytes{name!=""} > 0
+        for: 5m
+        labels:
+          severity: warning
+          category: memory
+        annotations:
+          summary: "Conteneur {{ $labels.name }} proche de sa limite RAM"
+          value: "{{ $value | printf \"%.1f\" }}% (> 90% de mem_limit)"
+          description: "Le conteneur {{ $labels.name }} consomme plus de 90% de sa limite mémoire Docker : risque d'OOMKill imminent."
+          action: |
+            1. Vérifier la conso et l'historique OOM : `docker stats --no-stream {{ $labels.name }}` et `docker inspect {{ $labels.name }} | grep -E 'OOMKilled|RestartCount|Memory'`
+            2. Lire les logs pour repérer une fuite ou un pic légitime : `docker logs --tail=80 {{ $labels.name }}`
+            3. Ajuster `mem_limit` dans le `docker-compose.yml` concerné si la charge est normale
+
+  # ============================================================================
+  # 4. TRAFIC HTTP NPM (mtail)
+  # ============================================================================
+  - name: npm_http_traffic
+    interval: 60s
+    rules:
+      - alert: NpmHighHttp5xxRate
+        expr: sum by (host) (rate(npm_http_requests_total{status_class="5xx"}[5m])) * 60 > 5
+        for: 3m
+        labels:
+          severity: critical
+          category: http
+        annotations:
+          summary: "Pic d'erreurs HTTP 5xx sur {{ $labels.host }}"
+          value: "{{ $value | printf \"%.1f\" }} req/min (> 5/min)"
+          description: "NPM renvoie plus de 5 erreurs 5xx/min sur {{ $labels.host }} depuis 3 minutes (backend HS, 502 Bad Gateway ou 504 Timeout)."
+          action: |
+            1. Lister les dernières erreurs 5xx sur ce domaine : `grep -h " {{ $labels.host }} " /path/to/npm/data/logs/proxy-host-*_access.log | grep -E " 5[0-9]{2} " | tail -n 30`
+            2. Vérifier les logs NPM et l'état du conteneur backend : `docker logs --tail=60 npm` et `docker ps -a`
+            3. Diagnostiquer les logs du backend ciblé avant tout redémarrage
+
+      - alert: NpmHighHttp401403Spike
+        expr: sum by (host) (rate(npm_http_requests_total{status_class=~"401|403"}[5m])) * 60 > 20
+        for: 3m
+        labels:
+          severity: warning
+          category: http_security
+        annotations:
+          summary: "Pic HTTP 401/403 sur {{ $labels.host }}"
+          value: "{{ $value | printf \"%.1f\" }} req/min (> 20/min)"
+          description: "Volume anormal de réponses 401/403 sur {{ $labels.host }} : tentative probable de brute-force, token invalide ou client mal configuré."
+          action: |
+            1. Identifier les IP sources et chemins ciblés dans les logs d'accès NPM
+            2. Vérifier les décisions CrowdSec en cours : `docker exec monitoring-crowdsec cscli decisions list`
+            3. Garde-fou : vérifier que l'IP n'appartient pas au LAN `192.168.1.0/24` ni au VPN `10.8.0.0/24` avant toute action firewall
+
+      - alert: NpmHighHttp404ScanRate
+        expr: sum by (host) (rate(npm_http_requests_total{status_class="404"}[5m])) * 60 > 30
+        for: 5m
+        labels:
+          severity: warning
+          category: http_security
+        annotations:
+          summary: "Scan HTTP 404 soutenu sur {{ $labels.host }}"
+          value: "{{ $value | printf \"%.1f\" }} req/min (> 30/min)"
+          description: "Plus de 30 requêtes 404/min sur {{ $labels.host }} depuis 5 minutes : scan automatisé de vulnérabilités en cours."
+          action: |
+            1. Extraire les IP et chemins scannés dans les logs NPM
+            2. Vérifier la détection CrowdSec et le blocage nftables : `docker exec monitoring-crowdsec cscli alerts list -l 15` et `sudo nft list set ip crowdsec crowdsec-blacklists-crowdsec`
+            3. Vérifier la whitelist `192.168.1.0/24` / `10.8.0.0/24` avant tout bannissement manuel
+
+  # ============================================================================
+  # 5. SÉCURITÉ, CROWDSEC & BOUNCER NFTABLES
+  # ============================================================================
+  - name: security_crowdsec
+    interval: 60s
+    rules:
+      - alert: CrowdSecBouncerInactive
+        expr: (up{job="crowdsec"} == 1) and on(instance) (increase(cs_lapi_bouncer_requests_total{bouncer="rpi5-nftables"}[5m]) == 0)
+        for: 3m
+        labels:
+          severity: critical
+          category: security_bouncer
+        annotations:
+          summary: "Bouncer firewall CrowdSec (rpi5-nftables) inactif"
+          value: "0 requête LAPI / 5 min"
+          description: "Le bouncer nftables sur l'hôte ne contacte plus la LAPI CrowdSec depuis plus de 5 minutes : les nouveaux bannissements SSH/NPM ne sont plus appliqués au pare-feu."
+          action: |
+            1. Vérifier le service et ses logs : `sudo systemctl status crowdsec-firewall-bouncer --no-pager` et `sudo journalctl -u crowdsec-firewall-bouncer -n 40 --no-pager`
+            2. Contrôler la table nftables et l'enregistrement bouncer : `sudo nft list table ip crowdsec` et `docker exec monitoring-crowdsec cscli bouncers list`
+            3. Garde-fou : vérifier la whitelist `192.168.1.0/24` et `10.8.0.0/24` dans `mywhitelists.yaml` avant `sudo systemctl restart crowdsec-firewall-bouncer`
+
+      - alert: CrowdSecSshBruteForceSpike
+        expr: sum by (instance) (increase(cs_bucket_overflowed_total{name=~"crowdsecurity/ssh-.*"}[15m])) >= 10
+        for: 2m
+        labels:
+          severity: warning
+          category: security_ssh
+        annotations:
+          summary: "Pic d'attaques brute-force SSH (CrowdSec)"
+          value: "{{ $value | printf \"%.0f\" }} débordements / 15 min (>= 10)"
+          description: "CrowdSec a déclenché au moins 10 scénarios SSH en 15 minutes : campagne active sur SSH."
+          action: |
+            1. Vérifier les tentatives SSH et les bans actifs : `sudo journalctl -u ssh -n 40 --no-pager` et `docker exec monitoring-crowdsec cscli decisions list`
+            2. Confirmer le blocage effectif côté pare-feu : `sudo nft list set ip crowdsec crowdsec-blacklists-crowdsec`
+            3. Garde-fou : contrôler qu'aucune IP du LAN `192.168.1.0/24` ou VPN `10.8.0.0/24` n'est bloquée et vérifier `sudo sshd -T | grep -E 'passwordauthentication|permitrootlogin'`
+
+      - alert: CrowdSecNpmAttackSpike
+        expr: sum by (instance) (increase(cs_bucket_overflowed_total{name=~"crowdsecurity/http-.*|crowdsecurity/CVE-.*"}[15m])) >= 10
+        for: 2m
+        labels:
+          severity: warning
+          category: security_npm
+        annotations:
+          summary: "Pic d'attaques HTTP / CVE sur NPM (CrowdSec)"
+          value: "{{ $value | printf \"%.0f\" }} débordements / 15 min (>= 10)"
+          description: "CrowdSec a déclenché au moins 10 scénarios HTTP/CVE en 15 minutes sur les logs NPM (`*.homelab.example.com`)."
+          action: |
+            1. Consulter les alertes et décisions CrowdSec : `docker exec monitoring-crowdsec cscli alerts list -l 20` et `docker exec monitoring-crowdsec cscli decisions list`
+            2. Vérifier le blocage nftables (chaînes `input` et `forward`) : `sudo nft list table ip crowdsec`
+            3. Garde-fou : confirmer la présence de `192.168.1.0/24` et `10.8.0.0/24` dans `mywhitelists.yaml` avant toute action manuelle
+
+      - alert: CrowdSecHighActiveLocalBans
+        expr: sum by (instance) (cs_active_decisions{action="ban",origin="crowdsec"}) >= 25
+        for: 5m
+        labels:
+          severity: warning
+          category: security_bans
+        annotations:
+          summary: "Nombre élevé de bannissements locaux CrowdSec"
+          value: "{{ $value | printf \"%.0f\" }} bans locaux actifs (>= 25)"
+          description: "Au moins 25 IP sont bannies localement en simultané : vague d'attaques coordonnée ou faux positif potentiel."
+          action: |
+            1. Auditer les motifs et IP bannies : `docker exec monitoring-crowdsec cscli decisions list -o human` et `docker exec monitoring-crowdsec cscli metrics`
+            2. Vérifier la cohérence avec nftables : `sudo nft list set ip crowdsec crowdsec-blacklists-crowdsec`
+            3. Garde-fou : si une IP légitime est impactée, mettre à jour `mywhitelists.yaml` et débannir via `docker exec monitoring-crowdsec cscli decisions delete --ip <IP>`
+
+      - alert: CrowdSecNpmParserErrorRate
+        expr: |
+          (
+            sum by (source) (rate(cs_parser_hits_ko_total{acquis_type="nginx-proxy-manager"}[10m]))
+            /
+            clamp_min(sum by (source) (rate(cs_parser_hits_total{acquis_type="nginx-proxy-manager"}[10m])), 0.001)
+          ) * 100 > 30
+          and sum by (source) (increase(cs_parser_hits_total{acquis_type="nginx-proxy-manager"}[10m])) > 20
+        for: 10m
+        labels:
+          severity: warning
+          category: security_parser
+        annotations:
+          summary: "Erreurs de parsing CrowdSec sur NPM ({{ $labels.source }})"
+          value: "{{ $value | printf \"%.1f\" }}% non parsés (> 30%)"
+          description: "Plus de 30% des lignes du log NPM {{ $labels.source }} ne sont pas parsées par CrowdSec : détection d'attaques HTTP dégradée."
+          action: |
+            1. Vérifier les compteurs de parsing CrowdSec : `docker exec monitoring-crowdsec cscli metrics`
+            2. Inspecter les dernières lignes du log NPM concerné
+            3. Vérifier que la collection `crowdsecurity/nginx-proxy-manager` est à jour : `docker exec monitoring-crowdsec cscli collections list`

@@ -1,0 +1,32 @@
+# Parse les logs d'accès Nginx Proxy Manager (proxy-host-*_access.log)
+# Formats supportés :
+#   [25/Dec/2026:13:13:37 +0000] - 200 200 - GET https media.homelab.example.com "/path" [Client 203.0.113.10] ...
+#   [25/Dec/2026:11:08:40 +0000] - - 401 - GET https ssh.homelab.example.com "/.env" [Client 203.0.113.10] ...
+
+counter npm_http_requests_total by host, status_class
+
+/^\[[^\]]+\] \S+ \S+ (?P<status>\d{3}) - [A-Z]+ https? (?P<host>[a-zA-Z0-9.-]+) "/ {
+  $host =~ /homelab\.example\.com$/ {
+    $status =~ /^2/ {
+      npm_http_requests_total[$host]["2xx"]++
+    }
+    $status =~ /^3/ {
+      npm_http_requests_total[$host]["3xx"]++
+    }
+    $status == "401" {
+      npm_http_requests_total[$host]["401"]++
+    }
+    $status == "403" {
+      npm_http_requests_total[$host]["403"]++
+    }
+    $status == "404" {
+      npm_http_requests_total[$host]["404"]++
+    }
+    $status =~ /^4/ && $status != "401" && $status != "403" && $status != "404" {
+      npm_http_requests_total[$host]["4xx_other"]++
+    }
+    $status =~ /^5/ {
+      npm_http_requests_total[$host]["5xx"]++
+    }
+  }
+}

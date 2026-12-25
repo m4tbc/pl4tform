@@ -1,0 +1,48 @@
+version: "2.4"
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  wg-easy:
+    image: ghcr.io/wg-easy/wg-easy:14
+    container_name: wg-easy
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.5
+    logging: *default-logging
+    env_file:
+      - .env
+    volumes:
+      - ./config:/etc/wireguard
+      - /lib/modules:/lib/modules:ro
+    ports:
+      - "51820:51820/udp"
+      # WebUI strictement bindée sur l'IP LAN (jamais exposée sur 0.0.0.0)
+      - "192.168.1.100:51821:51821/tcp"
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv4.conf.all.src_valid_mark=1
+    networks:
+      - wireguard_net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:51821/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+networks:
+  wireguard_net:
+    name: wireguard_net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.25.0.0/24
+          gateway: 172.25.0.1

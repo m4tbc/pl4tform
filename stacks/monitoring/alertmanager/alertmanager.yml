@@ -1,0 +1,42 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: "discord"
+  group_by: ["alertname", "service", "host", "instance"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+inhibit_rules:
+  # Une alerte critical inhibe uniquement la warning de même catégorie sur la même cible
+  - source_matchers:
+      - severity="critical"
+    target_matchers:
+      - severity="warning"
+    equal: ["instance", "service", "category"]
+
+receivers:
+  - name: "discord"
+    discord_configs:
+      - webhook_url_file: /tmp/discord_webhook_url
+        send_resolved: true
+        title: '{{- if eq .Status "firing" -}}🚨 [FIRING:{{ .Alerts.Firing | len }}]{{- else -}}✅ [RESOLVED]{{- end }} {{ if .CommonLabels.severity }}[{{ .CommonLabels.severity | toUpper }}] {{ end }}{{ if .CommonLabels.alertname }}{{ .CommonLabels.alertname }}{{ else }}Alerte Monitoring{{ end -}}'
+        message: |-
+          {{- range $i, $alert := .Alerts -}}
+          {{- if gt $i 0 }}
+
+          ────────────────────
+          {{ end -}}
+          **{{ if $alert.Annotations.summary }}{{ $alert.Annotations.summary }}{{ else }}{{ $alert.Labels.alertname }}{{ end }}**
+          • **Alerte :** `{{ $alert.Labels.alertname }}` | **Sévérité :** `{{ if $alert.Labels.severity }}{{ $alert.Labels.severity | toUpper }}{{ else }}INFO{{ end }}` | **Statut :** `{{ $alert.Status | toUpper }}`
+          • **Cible :** `{{ if $alert.Labels.service }}{{ $alert.Labels.service }}{{ else if $alert.Labels.host }}{{ $alert.Labels.host }}{{ else if $alert.Labels.name }}{{ $alert.Labels.name }}{{ else if $alert.Labels.instance }}{{ $alert.Labels.instance }}{{ else }}rpi5-homelab{{ end }}`{{ if $alert.Labels.job }} | **Job :** `{{ $alert.Labels.job }}`{{ end }}{{ if $alert.Labels.reason }} | **Scénario :** `{{ $alert.Labels.reason }}`{{ end }}
+          • **Début :** `{{ $alert.StartsAt.Local.Format "2006-01-02 15:04:05 MST" }}`{{ if eq $alert.Status "resolved" }} | **Résolu :** `{{ $alert.EndsAt.Local.Format "2006-01-02 15:04:05 MST" }}`{{ end }}{{ if $alert.Annotations.value }} | **Valeur :** `{{ $alert.Annotations.value }}`{{ end }}
+          {{ if $alert.Annotations.description }}**Diagnostic :** {{ $alert.Annotations.description }}
+          {{ end -}}
+          {{ if $alert.Annotations.action }}**Action recommandée :**
+          {{ $alert.Annotations.action }}
+          {{ end -}}
+          {{ if $alert.Annotations.runbook_url }}**Référence :** {{ $alert.Annotations.runbook_url }}
+          {{ end -}}
+          {{- end -}}
